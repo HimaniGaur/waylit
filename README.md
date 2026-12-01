@@ -1,14 +1,22 @@
 # Waylit
 
-**Beyond the shortest path.**
+**Evaluate the trade-off beyond the shortest path.**
 
 Waylit is an open-source, provider-agnostic TypeScript SDK for evaluating and ranking existing candidate routes using contextual observations and configurable policies. Give it routes, observations, and preferences; it returns eligibility, scores, a deterministic recommendation, and an explanation.
 
 Waylit is not a navigation engine: it does not generate routes, fetch live data, or depend on a mapping provider, React, a backend, or an AI service.
 
+[Quickstart](#quickstart) · [Architecture](#architecture) · [SDK contract](docs/sdk-contract.md) · [Contributing](CONTRIBUTING.md)
+
+## Why Waylit
+
+Applications often have route alternatives but need a separate decision layer to compare them against user preferences. Waylit keeps that evaluation independent of the routing provider: define numeric factors, supply observations, set a detour budget, and receive a recommendation your application can explain.
+
+The SDK separates hard eligibility constraints from soft preferences and makes incomplete observations visible rather than turning unknown values into reassuring scores.
+
 ## Installation status
 
-Waylit is **not currently published to npm**. To build and try the package locally:
+Waylit is **not currently published to npm**. To build and try the package locally, use Node.js 22 (the version used by CI) and npm:
 
 ```sh
 git clone https://github.com/HimaniGaur/waylit.git
@@ -19,6 +27,7 @@ npm pack
 mkdir ../waylit-consumer
 cd ../waylit-consumer
 npm init -y
+npm pkg set type=module
 npm install ../waylit/waylit-0.1.0.tgz
 ```
 
@@ -73,7 +82,97 @@ console.log(result.explanation)
 // Active streets had the highest preference score among eligible routes and adds 2 minutes over the fastest route.
 ```
 
+Save the example as `example.ts` in the consumer directory. To compile and run it:
+
+```sh
+npm install --save-dev typescript
+npx tsc example.ts --target ES2022 --module NodeNext --moduleResolution NodeNext --strict --outDir compiled
+node compiled/example.js
+```
+
+Expected recommendation: `Active streets`. The two routes score 20 and 90 respectively, and the two-minute detour is within the three-minute budget.
+
 The example uses developer-supplied observations; it does not imply that Waylit collects or verifies them.
+
+## Architecture
+
+```text
+Host application
+  Routing provider -> candidate routes + durations
+  Context sources  -> numeric observations (or null)
+  Product policy   -> factor definitions + user preferences
+                           |
+                           v
+                    evaluateRoutes()
+                    1. Validate inputs
+                    2. Apply maximum-detour constraint
+                    3. Score eligible routes
+                    4. Check observation completeness
+                    5. Select deterministically + explain
+                           |
+                           v
+             Recommendation, per-route results, warnings
+```
+
+- [`src/sdk/index.ts`](src/sdk/index.ts): public types, validation, evaluator, and default `weightedNormalizedScoring` strategy. The optional second argument to `evaluateRoutes` accepts a `ScoringStrategy`.
+- [`src/sdk/example.ts`](src/sdk/example.ts): synthetic routes, factors, and preference presets.
+- [`src/ui/`](src/ui/): React demonstration and scenario controls. UI logic supplies inputs to the SDK; it is outside the runtime package.
+- [`scripts/consumer-smoke.mjs`](scripts/consumer-smoke.mjs): packs the SDK, installs it in a temporary consumer, compiles TypeScript, and checks runtime behavior and package contents.
+
+Provider adapters and observation freshness belong to the host application. The SDK accepts normalized input objects and performs no network requests.
+
+## API examples
+
+The following examples reuse `routes`, `contexts`, `factors`, and `policy` from the quickstart.
+
+### Change the detour budget
+
+```ts
+const shortestOnly = evaluateRoutes({
+  routes, contexts, factors,
+  preset: { ...policy, id: 'no-detour', maxExtraMinutes: 0 },
+})
+console.log(shortestOnly.recommendedRouteId) // "quiet"
+console.log(shortestOnly.basis) // "shortest_duration"
+```
+
+### Handle incomplete observations
+
+```ts
+const partial = evaluateRoutes({
+  routes, factors, preset: policy,
+  contexts: [
+    { routeId: 'quiet', factors: { activity: 2 } },
+    { routeId: 'active', factors: { activity: null } },
+  ],
+})
+console.log(partial.status) // "provisional"
+console.log(partial.recommendedRouteId) // "quiet"
+console.log(partial.routes.find((r) => r.routeId === 'active')?.score) // null
+console.log(partial.warnings)
+```
+
+Check `status`, `warnings`, and `recommendedRouteId` before presenting a result. A provisional choice does not establish that a route with missing data is worse. When no eligible route has complete positively weighted observations, a nonzero-detour policy returns `insufficient_data` with no recommendation.
+
+### Override a preference weight
+
+```ts
+const personalized = evaluateRoutes({
+  routes, contexts, factors,
+  preset: { ...policy, weightOverrides: { activity: 2 } },
+})
+```
+
+Weights are relative: changing the only factor's weight does not change its normalized score. With multiple factors, overrides change their relative influence. Use `direction: 'lower'` for factors where smaller observations are preferred.
+
+## Use cases
+
+These are integration patterns enabled by the input model, not bundled provider integrations:
+
+- **Walking-route comparisons:** compare supplied lighting or street-activity observations within a user's detour budget.
+- **Preference controls:** let an application adjust factor weights while retaining a fixed eligibility rule.
+- **Product scenario evaluation:** compare synthetic observations and policies before connecting real data sources.
+- **Provider-independent decision layers:** adapt route alternatives from a chosen routing service into one evaluation contract.
 
 ## Policies, scores, and data
 
@@ -97,4 +196,29 @@ npm run test:consumer
 npm run dev
 ```
 
-The React demo is supporting evidence, not an SDK dependency. Its routes and observations are synthetic. On the main screen, switch between Better Lighting and Shortest Walk; scroll down to compare synthetic scenarios and try the closure, detour, and incomplete-data controls. The demo calls the SDK evaluator and does not generate directions or make real-world safety claims. See the [hackathon browser evidence](https://github.com/HimaniGaur/waylit/blob/feature/scenario-simulator/docs/hackathon-evidence.md) for recorded verification and its limits.
+The React demo is supporting evidence, not an SDK dependency. Its routes and observations are synthetic. On the main screen, switch between Better Lighting and Shortest Walk; scroll down to compare synthetic scenarios and try the closure, detour, and incomplete-data controls. The demo calls the SDK evaluator and does not generate directions or make real-world safety claims. See the [hackathon browser evidence](docs/hackathon-evidence.md) for recorded verification and its limits.
+
+
+## Documentation
+
+- [SDK contract](docs/sdk-contract.md) — input/output types, validation, and recommendation semantics.
+- [Getting started](docs/wiki/Getting-Started.md) · [API reference](docs/wiki/API-Reference.md) · [Concepts](docs/wiki/Concepts.md).
+- [Demo and evidence](docs/wiki/Demo-and-Evidence.md) · [Repository audit](docs/REPOSITORY_AUDIT.md) (historical findings; some predate the current CI workflow and successful package checks).
+
+## Known limitations
+
+- The package is not published to npm; build and install the local tarball.
+- Route generation, maps, geospatial aggregation, and live observation collection are outside the SDK.
+- Observations have no built-in timestamps, provenance, or freshness checks. Hosts must handle those concerns and pass `null` for values they cannot use.
+- Custom scoring strategy outputs are trusted rather than validated by the evaluator. Strategy authors must ensure finite, coherent scores and factor results.
+- The default strategy is a weighted normalized comparison, not a learned model or a probability of safety. Outcomes depend on host-defined factors, bounds, and observations.
+- The built-in hard constraint is maximum extra duration. Other exclusions, including closures, must be enforced by the host before evaluation.
+- The demo uses synthetic data; recorded browser evidence does not establish real-world route quality or production readiness.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, repository structure, validation commands, and pull-request guidance. Bug reports should include a minimal input, expected result, and actual result. Avoid including personal location data.
+
+## License
+
+[MIT](LICENSE).

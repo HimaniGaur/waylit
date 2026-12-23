@@ -31,7 +31,8 @@
     "typecheck": "tsc -p tsconfig.sdk.json --noEmit && tsc -b",
     "test": "vitest run",
     "test:consumer": "npm run build:sdk && node scripts/consumer-smoke.mjs",
-    "preview": "vite preview --host 0.0.0.0"
+    "preview": "vite preview --host 0.0.0.0",
+    "build:demo": "vite build --base=./ --outDir dist/demo --emptyOutDir"
   },
   "devDependencies": {
     "@types/react": "^19.1.8",

@@ -114,3 +114,190 @@ describe('Waylit SDK', () => {
     expect(evaluateRoutes({ routes: sameDurationRoutes, contexts: sameDurationContexts, factors: tiedFactors, preset })).toEqual(lexicalResult)
   })
 })
+
+describe('scoring strategy result validation', () => {
+  type StrategyResult = ReturnType<ScoringStrategy['score']>
+  const input = { routes, contexts, factors, preset: presets[0] }
+  const withResult = (transform: (result: StrategyResult) => unknown): ScoringStrategy => ({
+    id: 'custom-test',
+    score: (scoringInput) => transform(weightedNormalizedScoring.score(scoringInput)) as StrategyResult,
+  })
+  const withObservedField = (field: string, value: unknown) => withResult((result) => ({
+    ...result,
+    observedFactors: [{ ...result.observedFactors[0], [field]: value }, ...result.observedFactors.slice(1)],
+  }))
+
+  it('accepts a nonlinear strategy without forcing default score or contribution reconciliation', () => {
+    const strategy: ScoringStrategy = {
+      id: 'nonlinear',
+      score(scoringInput) {
+        const result = weightedNormalizedScoring.score(scoringInput)
+        return {
+          ...result,
+          score: scoringInput.route.id === 'route-a' ? 100 : 0,
+          observedFactors: result.observedFactors.map((factor) => ({ ...factor, contribution: -2 })),
+        }
+      },
+    }
+    const result = evaluateRoutes(input, strategy)
+    expect(result.recommendedRouteId).toBe('route-a')
+    expect(result.routes[0].score).toBe(100)
+    expect(result.routes[1].score).toBe(0)
+  })
+
+  it('preserves null scores and allows non-exhaustive factor lists', () => {
+    const result = evaluateRoutes(input, withResult((result) => ({
+      score: null,
+      observedFactors: result.observedFactors.slice(0, 1),
+      missingFactors: [],
+    })))
+    expect(result.status).toBe('insufficient_data')
+    expect(result.routes[0].score).toBeNull()
+    expect(result.routes[0].missingFactors).toEqual(['open-businesses', 'disruptions'])
+    const completeNull = evaluateRoutes(input, withResult((result) => ({ ...result, score: null })))
+    expect(completeNull.routes[0]).toMatchObject({ score: null, dataCoverage: 1, missingFactors: [] })
+  })
+
+  it.each([NaN, Infinity, -Infinity, -0.01, 100.01, '50', undefined])('rejects invalid score %s', (score) => {
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, score })))).toThrow(/custom-test.*route-a.*score/i)
+  })
+
+  it.each([null, undefined, [], 42])('rejects malformed result %s', (value) => {
+    expect(() => evaluateRoutes(input, withResult(() => value))).toThrow(/result object/i)
+  })
+
+  it('rejects malformed factor arrays and entries', () => {
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, observedFactors: null })))).toThrow(/observedFactors/)
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, missingFactors: {} })))).toThrow(/missingFactors/)
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, observedFactors: [null] })))).toThrow(/observed factor.*object/i)
+  })
+
+  it('rejects unknown or duplicate IDs in either factor list and overlapping lists', () => {
+    expect(() => evaluateRoutes(input, withObservedField('factorId', 'unregistered'))).toThrow(/unknown observed factor/i)
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, observedFactors: [...result.observedFactors, result.observedFactors[0]] })))).toThrow(/duplicate observed factor/i)
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, missingFactors: ['unregistered'] })))).toThrow(/unknown missing factor/i)
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, observedFactors: [], missingFactors: ['lighting', 'lighting'] })))).toThrow(/duplicate missing factor/i)
+    expect(() => evaluateRoutes(input, withResult((result) => ({ ...result, missingFactors: ['lighting'] })))).toThrow(/both observed and missing/i)
+  })
+
+  it('rejects observed values inconsistent with the input, including unknown observations', () => {
+    expect(() => evaluateRoutes(input, withObservedField('value', 0.9))).toThrow(/value.*lighting.*context observation/i)
+    expect(() => evaluateRoutes(input, withObservedField('value', NaN))).toThrow(/value.*lighting/i)
+    const unknownInput = { ...input, contexts: contexts.map((context) => ({ ...context, factors: { ...context.factors, lighting: null } })) }
+    const fabricated = withResult((result) => ({
+      ...result,
+      observedFactors: [...result.observedFactors, { factorId: 'lighting', label: 'Lighting', value: 0.5, normalizedValue: 0.5, weight: 0.75, contribution: 37.5 }],
+      missingFactors: [],
+    }))
+    expect(() => evaluateRoutes(unknownInput, fabricated)).toThrow(/value.*lighting.*context observation/i)
+  })
+
+  it.each([NaN, Infinity, -Infinity, -0.01, 1.01, '0.5'])('rejects invalid normalizedValue %s', (value) => {
+    expect(() => evaluateRoutes(input, withObservedField('normalizedValue', value))).toThrow(/normalizedValue.*lighting/i)
+  })
+
+  it.each([NaN, Infinity, -Infinity, '20', undefined])('rejects malformed contribution %s', (value) => {
+    expect(() => evaluateRoutes(input, withObservedField('contribution', value))).toThrow(/contribution.*lighting/i)
+  })
+
+  it.each([NaN, Infinity, -1, '1'])('rejects malformed weight %s', (value) => {
+    expect(() => evaluateRoutes(input, withObservedField('weight', value))).toThrow(/weight.*lighting/i)
+  })
+
+  it('rejects malformed labels', () => {
+    expect(() => evaluateRoutes(input, withObservedField('label', null))).toThrow(/label.*lighting/i)
+  })
+
+  it('propagates the original strategy exception unchanged', () => {
+    const failure = new Error('strategy failed')
+    const strategy: ScoringStrategy = { id: 'throwing', score() { throw failure } }
+    let caught: unknown
+    try {
+      evaluateRoutes(input, strategy)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBe(failure)
+  })
+
+  it('keeps the default result valid when only zero-weight observations are present', () => {
+    const preset = { ...presets[0], weightOverrides: { lighting: 1, 'open-businesses': 0, disruptions: 0 } }
+    const incomplete = { routeId: 'route-a', factors: { lighting: null, 'open-businesses': 2, disruptions: 1 } }
+    const raw = weightedNormalizedScoring.score({ route: routes[0], context: incomplete, factors, preset })
+    expect(raw.score).toBeNull()
+    expect(raw.observedFactors.every((factor) => factor.contribution === 0)).toBe(true)
+    const result = evaluateRoutes({ routes: [routes[0]], contexts: [incomplete], factors, preset })
+    expect(result.status).toBe('insufficient_data')
+    expect(result.routes[0]).toMatchObject({ score: null, dataCoverage: 0, missingFactors: ['lighting'] })
+  })
+
+  it('keeps full default scores in range despite floating-point overshoot', () => {
+    const fullFactors = Array.from({ length: 9 }, (_, index) => ({ ...factors[0], id: `factor-${index}`, weight: 1 }))
+    const fullContext = { routeId: routes[0].id, factors: Object.fromEntries(fullFactors.map((factor) => [factor.id, 1])) }
+    const result = evaluateRoutes({ routes: [routes[0]], contexts: [fullContext], factors: fullFactors, preset: presets[1] })
+    expect(result.routes[0].score).toBe(100)
+  })
+})
+
+describe('duration and zero-weight policy', () => {
+  it('keeps zero-weight unknowns informational and independent of score, coverage and status', () => {
+    const preset = { ...presets[0], weightOverrides: { lighting: 1, 'open-businesses': 0, disruptions: 0 } }
+    const partial = contexts.map(({ routeId, factors }) => ({ routeId, factors: { lighting: factors.lighting } }))
+    const complete = evaluateRoutes({ routes, contexts, factors, preset })
+    const result = evaluateRoutes({ routes, contexts: partial, factors, preset })
+    expect(result.recommendedRouteId).toBe(complete.recommendedRouteId)
+    expect(result.status).toBe('recommended')
+    expect(result.warnings).toEqual(complete.warnings)
+    for (const route of result.routes.filter((route) => route.eligible)) {
+      expect(route.score).toBe(complete.routes.find((item) => item.routeId === route.routeId)?.score)
+      expect(route.dataCoverage).toBe(1)
+      expect(route.missingFactors).toEqual([])
+      expect(route.factorResults.find((item) => item.factorId === 'open-businesses')).toMatchObject({
+        status: 'unknown', value: null, effectiveWeight: 0, contribution: null,
+      })
+      expect(route.explanation).not.toContain('unknown')
+    }
+  })
+
+  it('breaks fastest-duration ties by route ID regardless of environmental scores and input order', () => {
+    const tiedRoutes = [{ ...routes[1], durationMinutes: 12 }, routes[0], routes[2]]
+    const input = { routes: tiedRoutes, contexts, factors, preset: presets[1] }
+    const result = evaluateRoutes(input)
+    expect(result.routes.find((route) => route.routeId === 'route-b')!.score!).toBeGreaterThan(result.routes[1].score!)
+    expect(result).toMatchObject({ recommendedRouteId: 'route-a', status: 'recommended', basis: 'shortest_duration' })
+    expect(result.explanation).toContain('by route ID among routes tied for shortest duration')
+    expect(evaluateRoutes({ ...input, routes: [...tiedRoutes].reverse() }).recommendedRouteId).toBe('route-a')
+  })
+
+  it('keeps the same duration selection when the fastest route has no environmental data', () => {
+    const tied = [{ ...routes[1], durationMinutes: 12 }, routes[0]]
+    const result = evaluateRoutes({ routes: tied, contexts: [contexts[1]], factors, preset: presets[1] })
+    expect(result).toMatchObject({ recommendedRouteId: 'route-a', status: 'recommended', basis: 'shortest_duration' })
+    expect(result.routes.find((route) => route.routeId === 'route-a')?.score).toBeNull()
+    expect(result.warnings.join(' ')).toContain('does not change the duration-only selection')
+  })
+
+  it('supports a pure duration policy with all-zero weights or no factors, without invoking a custom strategy', () => {
+    const zero = factors.map((factor) => ({ ...factor, weight: 0 }))
+    const strategy = { id: 'not-called', score: vi.fn(weightedNormalizedScoring.score) }
+    const result = evaluateRoutes({ routes, contexts, factors: zero, preset: presets[1] }, strategy)
+    expect(result).toMatchObject({ recommendedRouteId: 'route-a', status: 'recommended', basis: 'shortest_duration' })
+    expect(result.routes[0]).toMatchObject({ score: null, dataCoverage: 0, missingFactors: [] })
+    expect(result.routes[0].factorResults.every((factor) => factor.effectiveWeight === 0)).toBe(true)
+    expect(strategy.score).not.toHaveBeenCalled()
+    expect(evaluateRoutes({ routes, contexts: [], factors: [], preset: presets[1] }).recommendedRouteId).toBe('route-a')
+    expect(() => evaluateRoutes({ routes, contexts: [], factors: [], preset: { ...presets[1], maxExtraMinutes: 5 } })).toThrow(/weight/i)
+  })
+
+  it('distinguishes a strategy declining to score from missing observations', () => {
+    const strategy: ScoringStrategy = {
+      id: 'abstain',
+      score: (input) => ({ ...weightedNormalizedScoring.score(input), score: null }),
+    }
+    const result = evaluateRoutes({ routes, contexts, factors, preset: presets[0] }, strategy)
+    expect(result.status).toBe('insufficient_data')
+    expect(result.warnings.join(' ')).toContain('scoring strategy returned no score')
+    expect(result.warnings.join(' ')).not.toContain('missing positively weighted observations')
+    expect(result.routes[0].explanation).toContain('strategy did not return a score')
+  })
+})

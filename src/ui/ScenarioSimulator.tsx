@@ -26,6 +26,7 @@ function getRouteReason(
   if (!routeResult) return 'This route was not included in the evaluation.'
   if (!routeResult.eligible) return routeResult.exclusionReasons.join(' ')
   if (route.id === evaluation.recommendedRouteId) return evaluation.explanation
+  if (evaluation.basis === 'shortest_duration') return 'Tied for shortest duration; the evaluator selects by route ID, not environmental score.'
   if (routeResult.score === null) return routeResult.explanation
   if (winnerResult?.score !== null && winnerResult?.score !== undefined && winner) {
     if (routeResult.score < winnerResult.score) {
@@ -128,7 +129,9 @@ export function ScenarioSimulator() {
             const observations = scenarioEvaluation.observations[route.id]
             const scoreLabel = isClosed
               ? 'Not scored · closed'
-              : routeResult?.score === null || routeResult?.score === undefined
+              : result.basis === 'shortest_duration' && routeResult?.eligible
+                ? 'Duration only'
+                : routeResult?.score === null || routeResult?.score === undefined
                 ? routeResult?.eligible ? 'Score unavailable' : 'Not scored'
                 : `${Math.round(routeResult.score)} / 100`
             const reason = getRouteReason(route, routeResult, isClosed, result, recommendation, winningResult)
@@ -156,7 +159,7 @@ export function ScenarioSimulator() {
                   <span className="scenario-sim__score">{scoreLabel}</span>
                   {!isClosed && routeResult && <span>{routeResult.extraMinutes > 0 ? `+${routeResult.extraMinutes} min vs. fastest` : 'Fastest duration'}</span>}
                 </div>
-                {routeResult?.score !== null && routeResult?.score !== undefined && !isClosed && (
+                {result.basis !== 'shortest_duration' && routeResult?.score !== null && routeResult?.score !== undefined && !isClosed && (
                   <div className="scenario-sim__meter" aria-label={`SDK preference score ${Math.round(routeResult.score)} out of 100`}>
                     <span style={{ width: `${routeResult.score}%` }} />
                   </div>

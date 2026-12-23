@@ -119,7 +119,7 @@ Host application
 - [`src/ui/`](src/ui/): React demonstration and scenario controls. UI logic supplies inputs to the SDK; it is outside the runtime package.
 - [`scripts/consumer-smoke.mjs`](scripts/consumer-smoke.mjs): packs the SDK, installs it in a temporary consumer, compiles TypeScript, and checks runtime behavior and package contents.
 
-Provider adapters and observation freshness belong to the host application. The SDK accepts normalized input objects and performs no network requests.
+Try the [runnable provider-shaped integration example](examples/provider-integration/README.md), tested against the packed SDK. It demonstrates adapting seconds to minutes, matching contextual observations, handling stale data, and excluding a closure outside the SDK. Provider adapters and observation freshness belong to the host application. The SDK accepts normalized input objects and performs no network requests.
 
 ## API examples
 
@@ -178,10 +178,11 @@ These are integration patterns enabled by the input model, not bundled provider 
 
 - **Hard constraint:** `maxExtraMinutes` excludes routes that exceed the detour from the fastest candidate before any preference scoring. Excluded routes have no score and cannot be recommended.
 - **Soft preference:** factor `weight`, `direction` (`higher` or `lower`), and optional `weightOverrides` determine how eligible routes compare. Values are normalized against each factor's bounds; scores are preference-fit scores from 0 to 100, not probabilities or safety assessments.
-- **Missing observations:** use `null`, or omit a registered factor from that route's context. The SDK reports it as `unknown`; it is never treated as zero. An incomplete eligible route has no score if any positively weighted observation is missing. A recommendation based on another complete eligible route is `provisional`; if no complete route can be compared, status is `insufficient_data` and the recommendation is `null`—except a zero-detour policy can select a shortest route by duration, then route ID, while clearly marking the result provisional.
+- **Zero weight:** under the default scoring strategy, ignored factors stay visible as informational observations without changing coverage or decision-relevant missingness. Custom strategies must respect configured weights.
+- **Missing observations:** use `null`, or omit a registered factor from that route's context. The SDK reports it as `unknown`; it is never treated as zero. An incomplete eligible route has no score if any positively weighted observation is missing. A recommendation based on another complete eligible route is `provisional`; if no complete route can be compared, status is `insufficient_data` and the recommendation is `null`—except a zero-detour policy selects by shortest duration, then route ID, independently of environmental evidence. Its duration-based recommendation does not imply environmental superiority.
 - **Stale observations:** freshness is not part of the SDK input model. If your application considers a value stale, pass `null` to the evaluator and retain freshness/source metadata separately.
-- **Determinism:** identical input and strategy produce identical results. Equal scores break by shorter duration, then lexicographic route ID. A zero-detour policy restricts eligibility to the shortest-duration route(s).
-- **Validation:** malformed input throws an `Error` with a field-specific message. At least one route, unique non-empty route and factor IDs, finite in-bounds observations, positive total factor weight, and finite non-negative detour limits are required. Missing route contexts are allowed and mean all registered observations are unknown.
+- **Determinism:** identical input and strategy produce identical results. Equal scores break by shorter duration, then lexicographic route ID. A zero-detour policy restricts eligibility to shortest-duration routes and breaks ties by route ID, not environmental score.
+- **Validation:** malformed input throws an `Error` with a field-specific message. At least one route, unique non-empty route and factor IDs, finite in-bounds observations, positive total factor weight for nonzero-detour preference scoring, and finite non-negative detour limits are required. Missing route contexts are allowed and mean all registered observations are unknown.
 
 See the [SDK contract](docs/sdk-contract.md) for the complete input/output behavior and validation rules.
 
@@ -193,15 +194,22 @@ npm test
 npm run typecheck
 npm run build
 npm run test:consumer
+npm run build:demo
 npm run dev
 ```
 
 The React demo is supporting evidence, not an SDK dependency. Its routes and observations are synthetic. On the main screen, switch between Better Lighting and Shortest Walk; scroll down to compare synthetic scenarios and try the closure, detour, and incomplete-data controls. The demo calls the SDK evaluator and does not generate directions or make real-world safety claims. See the [hackathon browser evidence](docs/hackathon-evidence.md) for recorded verification and its limits.
 
 
+## Static simulator deployment
+
+Build a standalone, subpath-compatible simulator with `npm run build:demo`; the output is `dist/demo/`. The [deployment guide](docs/RELEASE_CHECKLIST.md) covers GitHub Pages setup and release checks. The SDK build and demo deployment remain separate.
+
 ## Documentation
 
 - [SDK contract](docs/sdk-contract.md) — input/output types, validation, and recommendation semantics.
+- [Product decisions and case study](docs/PRODUCT_CASE_STUDY.md) — product boundary, milestones and trade-offs.
+- [Provider integration example](examples/provider-integration/README.md) · [Release checklist](docs/RELEASE_CHECKLIST.md).
 - [Getting started](docs/wiki/Getting-Started.md) · [API reference](docs/wiki/API-Reference.md) · [Concepts](docs/wiki/Concepts.md).
 - [Demo and evidence](docs/wiki/Demo-and-Evidence.md) · [Repository audit](docs/REPOSITORY_AUDIT.md) (historical findings; some predate the current CI workflow and successful package checks).
 
@@ -210,7 +218,7 @@ The React demo is supporting evidence, not an SDK dependency. Its routes and obs
 - The package is not published to npm; build and install the local tarball.
 - Route generation, maps, geospatial aggregation, and live observation collection are outside the SDK.
 - Observations have no built-in timestamps, provenance, or freshness checks. Hosts must handle those concerns and pass `null` for values they cannot use.
-- Custom scoring strategy outputs are trusted rather than validated by the evaluator. Strategy authors must ensure finite, coherent scores and factor results.
+- Custom strategy outputs are validated for structure, numeric bounds and observation consistency. The evaluator cannot prove a custom algorithm is appropriate or reconcile every custom score with its public factor breakdown.
 - The default strategy is a weighted normalized comparison, not a learned model or a probability of safety. Outcomes depend on host-defined factors, bounds, and observations.
 - The built-in hard constraint is maximum extra duration. Other exclusions, including closures, must be enforced by the host before evaluation.
 - The demo uses synthetic data; recorded browser evidence does not establish real-world route quality or production readiness.

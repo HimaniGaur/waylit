@@ -35,8 +35,8 @@ export default function App() {
             const isRecommended = result.recommendedRouteId === route.id
             return <article className={`route-card ${isRecommended ? 'recommended' : ''}`} key={route.id}>
               <div className="route-top"><div className="route-number">0{index + 1}</div><div className="route-title"><div className="route-name">{route.name}{isRecommended && <span className="best-badge">BEST MATCH</span>}</div><p>{route.description}</p></div><div className="route-time"><strong>{route.durationMinutes}</strong><span>min</span></div></div>
-              <div className="route-meta"><span>✦ {score.score === null ? 'Not enough data' : `${Math.round(score.score)} match`}</span><span>{score.eligible ? `+${score.extraMinutes} min vs. fastest` : `Outside ${preset.maxExtraMinutes} min detour limit`}</span></div>
-              <div className="meter"><span style={{ width: `${score.score ?? 0}%` }} /></div>
+              <div className="route-meta"><span>✦ {!score.eligible ? 'Not scored' : result.basis === 'shortest_duration' ? 'Duration only' : score.score === null ? 'Score unavailable' : `${Math.round(score.score)} match`}</span><span>{score.eligible ? `+${score.extraMinutes} min vs. fastest` : `Outside ${preset.maxExtraMinutes} min detour limit`}</span></div>
+              {score.eligible && result.basis !== 'shortest_duration' && score.score !== null && <div className="meter"><span style={{ width: `${score.score}%` }} /></div>}
               <div className="factor-row">{score.factorResults.filter((factor) => factor.status === 'observed').map((factor) => <span key={factor.factorId} className="factor-chip"><b>{factor.label}</b> {factor.factorId === 'lighting' ? `${Math.round(factor.value! * 100)}%` : factor.value}</span>)}{score.factorResults.filter((factor) => factor.status === 'unknown').map((factor) => <span key={factor.factorId} className="factor-chip unknown">? {factor.label} unknown</span>)}</div>
             </article>
           })}

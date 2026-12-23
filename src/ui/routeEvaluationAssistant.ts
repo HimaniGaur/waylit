@@ -147,7 +147,7 @@ export function evaluateConfirmedPolicy(
 export function explainEvaluation(result: EvaluationResult, routes: Route[], hardExclusions: HardExclusions = {}): EvaluationNarrative {
   const recommended = routes.find((route) => route.id === result.recommendedRouteId)
   const recommendedResult = result.routes.find((route) => route.routeId === result.recommendedRouteId)
-  const influentialFactors = (recommendedResult?.factorResults ?? [])
+  const influentialFactors = (result.basis === 'shortest_duration' ? [] : recommendedResult?.factorResults ?? [])
     .filter((factor) => factor.status === 'observed' && factor.effectiveWeight > 0)
     .map((factor) => ({ label: factor.label, points: (factor.contribution ?? 0) * 100 }))
     .sort((left, right) => right.points - left.points)

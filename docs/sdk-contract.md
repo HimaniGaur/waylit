@@ -28,7 +28,7 @@ export interface FactorDefinition {
   label: string;
   description: string;
   direction: FactorDirection;
-  weight: number;                  // finite, >= 0; all effective weights must not be zero
+  weight: number;                  // finite, >= 0; positive total required for nonzero-detour preference scoring
   bounds: { min: number; max: number }; // finite, min < max
 }
 
@@ -49,7 +49,7 @@ export interface PreferencePreset {
   id: string;
   label: string;
   description: string;
-  maxExtraMinutes: number;        // finite, >= 0; 0 keeps shortest-duration routes only
+  maxExtraMinutes: number;        // finite, >= 0; 0 selects shortest duration, then route ID
   weightOverrides?: Partial<Record<string, number>>; // finite, >= 0; known factor IDs only
 }
 
@@ -76,10 +76,10 @@ export interface RouteResult {
   extraMinutes: number;
   eligible: boolean;
   exclusionReasons: string[];
-  score: number | null;           // 0..100; null when ineligible or weighted data is incomplete
-  dataCoverage: number;          // 0..1, fraction of positive factor weight observed
+  score: number | null;           // 0..100; null when ineligible, weighted data incomplete, or strategy abstains
+  dataCoverage: number;          // 0..1, fraction of positive factor weight observed; 0 if none configured
   factorResults: FactorResult[];
-  missingFactors: string[];
+  missingFactors: string[]; // unknown positively weighted factor IDs
   explanation: string;
 }
 
@@ -102,7 +102,7 @@ export interface FactorContribution {
   value: number;
   normalizedValue: number;
   weight: number;                  // configured factor or preset weight, before normalization
-  contribution: number;            // contribution on the 0..100 score scale
+  contribution: number;            // finite strategy-defined contribution; default uses 0..100 scale
 }
 
 export interface ScoringInput {
@@ -131,8 +131,8 @@ The input reuses the existing `Route` and `RouteContext` interfaces rather than 
 ### Scoring
 - For a known numeric value `v`: normalize as `(v - min)/(max-min)` if `direction='higher'`, or `1-(v-min)/(max-min)` if `direction='lower'`.
 - Validate `v` is finite and within bounds. **Reject** out-of-bounds numeric values instead of silently clamping.
-- Effective weight is the preset override (when present), else factor weight. Normalize positive weights so they sum to 1. Zero weight means not considered by scoring or coverage.
-- A route is scored as `100 * Σ(effectiveWeight * normalizedValue)` only when all positively weighted observations are present. Retain numerical precision internally; formatting is a UI concern.
+- Effective weight is the preset override (when present), else factor weight. Normalize positive weights so they sum to 1. Zero weight means not considered by the default scoring strategy, coverage, or decision-relevant missingness. Zero-weight observations remain visible in factorResults as informational evidence. Custom strategies must honor configured weights; their independent scores are not re-derived by the evaluator.
+- The default public route score is `100 * Σ(effectiveWeight * normalizedValue)` when all positively weighted observations are present and the total weight is positive. Retain numerical precision internally; formatting is a UI concern.
 
 ### Missing values — deliberately conservative MVP policy
 - `null` or absent key means **unknown**, never `0`, full coverage, or an assertion of danger/safety.
@@ -140,19 +140,32 @@ The input reuses the existing `Route` and `RouteContext` interfaces rather than 
 - The SDK has no freshness field. Callers should pass stale observations as `null` and preserve their timestamps/provenance in their own data model.
 - A route with any such missing observation has `score: null` and cannot win *on environmental scoring*. Return factor-level missingness and the weight-weighted `dataCoverage` separately. Ineligible routes are excluded before calling the scoring strategy; their score is null and `factorResults` is empty.
 - If at least one eligible route has complete weighted observations, the highest-scoring complete route may be selected. **If any eligible competitor is incomplete, mark the outcome `provisional`** and explain that unscored alternatives could change the result.
-- If no eligible route has complete weighted observations, return `status: 'insufficient_data'`, `recommendedRouteId: null`, except for the explicitly time-only shortest-walk case below.
+- For nonzero detours, if no eligible route has a complete preference score (including when a custom strategy abstains), return `status: 'insufficient_data'`, `recommendedRouteId: null`. Shortest-only selection is independent of environmental completeness.
 - Do not present any normalized score as a personal safety probability.
 
 ### Constraints and shortest-walk preset
 - Calculate `fastestMinutes = min(routes.durationMinutes)` from the supplied valid routes.
 - Eligibility: `durationMinutes <= fastestMinutes + preset.maxExtraMinutes`. Excluded routes **never** win, regardless of score.
-- `Shortest Walk` preset sets `maxExtraMinutes: 0`, making only routes tied for minimum duration eligible. Select among these by complete score when there are multiple eligible routes; if none has a complete score, break ties deterministically using route ID. Mark the result's `basis: 'shortest_duration'`, explain the selection basis accurately, state that no environmental superiority is implied, and include uncertainty warnings.
+- `Shortest Walk` preset sets `maxExtraMinutes: 0`, making only routes tied for minimum duration eligible. Select among equal shortest durations by lexicographic route ID, regardless of preference scores or missing observations. Mark the result `status: 'recommended'` with `basis: 'shortest_duration'`: duration selection is definitive relative to supplied candidates, not proof of environmental quality. Scores, when calculated with positive weights, are informational only. Preserve warnings about unavailable environmental scores. An all-zero or empty factor set is valid for this duration-only policy: no custom strategy is invoked, score is null, coverage is 0, and known factor observations may still be displayed.
 - `Better Lighting` preset uses a nonzero detour allowance and higher weighting on the lighting factor. Select highest scored complete route, with tie breaks: shorter duration, then lexicographic ID.
 
 ### Validation
-- Reject: empty route collection; duplicate route IDs; duplicate factor IDs; invalid route duration; invalid bounds; negative/non-finite weights; effective total weight <= 0; negative/non-finite detour; preset override of nonexistent factor ID; nonnumeric/NaN/Infinity/out-of-range observed values.
+- Reject: empty route collection; duplicate route IDs; duplicate factor IDs; invalid route duration; invalid bounds; negative/non-finite weights; zero effective total weight for nonzero-detour scoring; non-finite total weight; negative/non-finite detour; preset override of nonexistent factor ID; nonnumeric/NaN/Infinity/out-of-range observed values.
 - Error behavior: use existing project error conventions if present; otherwise throw a descriptive `Error` that identifies field and route/factor.
 - Unregistered context keys: ignore with an explicit warning or reject consistently; for MVP **reject** to catch typos.
+
+### Custom scoring strategies
+
+The optional `ScoringStrategy` may use a different scoring algorithm from the default weighted normalized strategy. Before consuming the result of each eligible route's `score()` call, the evaluator validates these invariants:
+
+- The result must be an object with a `score` of `null` or a finite number in the inclusive range 0–100, and arrays for `observedFactors` and `missingFactors`.
+- Factor IDs in each list must be registered and unique; the lists must not overlap.
+- Observed factor entries must have a string label, a finite numeric value equal to the corresponding known context observation, a finite `normalizedValue` in 0–1, a finite non-negative `weight`, and a finite `contribution`.
+- The contract does not require the lists to cover every registered factor, enforce a particular normalization/weighting formula, or reconcile a strategy's score with its reported contributions. Contribution sign and magnitude beyond finiteness are not constrained for custom algorithms.
+
+The evaluator still derives public missingness, coverage and per-factor display contributions from the route context, the configured effective weights, and the strategy's reported normalized values. A factor omitted from `observedFactors` remains unknown in the public factor result; only unknown positively weighted factors are included in public `missingFactors`; the strategy's separate `missingFactors` list is validated but does not override that derivation. If any positively weighted factor is unknown, the evaluator continues to return a null route score. A strategy may also return `null` explicitly. For a zero-detour policy with no positive weights, environmental scoring is not needed and the custom strategy is not called. Strategy-defined score and contribution values still do not override duration-only selection. When positive weights are present, informational strategy outputs must still pass validation; a thrown strategy error still propagates even on a duration-only request. A strategy can list a known context factor as missing if it chooses not to use it; the evaluator does not treat that list as authoritative.
+
+Malformed strategy results throw a descriptive `Error` identifying the strategy, route and invalid field or factor. Errors thrown by the strategy itself propagate unchanged. This validation rejects malformed outputs; it does not establish that a custom algorithm is correct or that a route is safe.
 
 ### Explanation
 - Must refer to evidence and preferences, e.g., `Route B had the highest weighted preference fit among eligible, fully observed routes; it adds 4 minutes. Route A lacked lighting evidence, so this comparison is provisional.`
@@ -193,10 +206,12 @@ Expected: `betterLighting` recommends **Route B** (Route C is excluded on detour
 4. Add a synthetic factor and observations for each route; the evaluator includes it without evaluator changes.
 5. Weight overrides can change route rankings in a deliberately crafted fixture.
 6. Missing a positively weighted observation yields an unknown factor result, null route score, and coverage below 1; incomplete eligible alternatives make the outcome provisional.
-7. Invalid input matrix (NaN, Infinity, negative duration, bad bounds, all zero weights, unknown factor ID) yields descriptive failures.
+7. Invalid input matrix (NaN, Infinity, negative duration, bad bounds, all zero weights for a nonzero detour, unknown factor ID) yields descriptive failures.
 8. Tie scores => shorter duration wins, then stable lexical route ID.
 9. Same input evaluated twice => deterministic result.
-10. The React demo imports the SDK. Kane changes preset in the browser and verifies the displayed result; Kane is separate from SDK unit tests.
+10. A zero-weight missing observation does not affect the default score, coverage, warning or recommendation; it remains visible as unknown informational evidence.
+11. Equal fastest durations select by route ID even with differing or missing environmental scores; an empty factor set is supported for duration-only selection.
+12. The React demo imports the SDK. Kane changes preset in the browser and verifies the displayed result; Kane is separate from SDK unit tests.
 
 ## 6. Collaboration and integration
 

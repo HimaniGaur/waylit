@@ -45,7 +45,7 @@ export interface FactorContribution {
   normalizedValue: number
   /** Configured factor or preset weight before normalization. */
   weight: number
-  /** Contribution on the 0..100 score scale. */
+  /** Finite strategy-defined contribution; the default uses the 0..100 score scale. */
   contribution: number
 }
 
@@ -116,10 +116,11 @@ export const weightedNormalizedScoring: ScoringStrategy = {
       observed.push({ factorId: factor.id, label: factor.label, value, normalizedValue })
     }
     return {
-      score: totalWeight === 0 ? null : observed.reduce((sum, factor) => sum + factor.normalizedValue * (preset.weightOverrides?.[factor.factorId] ?? factors.find((item) => item.id === factor.factorId)!.weight) / totalWeight, 0) * 100,
+      // Bound harmless floating-point overshoot at the top of the documented scale.
+      score: totalWeight === 0 ? null : Math.min(100, observed.reduce((sum, factor) => sum + factor.normalizedValue * (preset.weightOverrides?.[factor.factorId] ?? factors.find((item) => item.id === factor.factorId)!.weight) / totalWeight, 0) * 100),
       observedFactors: observed.map((factor) => {
         const weight = preset.weightOverrides?.[factor.factorId] ?? factors.find((item) => item.id === factor.factorId)!.weight
-        return { ...factor, weight, contribution: factor.normalizedValue * weight / totalWeight * 100 }
+        return { ...factor, weight, contribution: totalWeight === 0 ? 0 : factor.normalizedValue * weight / totalWeight * 100 }
       }),
       missingFactors,
     }
@@ -150,7 +151,7 @@ function validateInputs(routes: Route[], contexts: RouteContext[], factors: Fact
     if (!factorIds.has(id) || !Number.isFinite(weight) || weight! < 0) throw new Error(`Invalid weight override for ${id}.`)
   }
   const totalWeight = weights.reduce((sum, weight) => sum + weight, 0)
-  if (!Number.isFinite(totalWeight) || totalWeight <= 0) throw new Error('Total factor weight must be finite and greater than zero.')
+  if (!Number.isFinite(totalWeight) || (totalWeight === 0 && preset.maxExtraMinutes !== 0)) throw new Error('Total factor weight must be finite and greater than zero for preference scoring.')
   for (const route of routes) {
     if (!route || typeof route.id !== 'string' || !route.id || ids.has(route.id)) throw new Error(`Route ID must be unique and non-empty: ${route?.id}`)
     if (typeof route.name !== 'string' || typeof route.description !== 'string') throw new Error(`Route name and description must be strings: ${route.id}.`)
@@ -170,6 +171,52 @@ function validateInputs(routes: Route[], contexts: RouteContext[], factors: Fact
     }
   }
   return contextById
+}
+
+/** Validate the extension boundary, without prescribing a scoring algorithm. */
+function validateStrategyResult(
+  result: ReturnType<ScoringStrategy['score']>,
+  strategyId: string,
+  route: Route,
+  context: RouteContext,
+  factors: FactorDefinition[],
+) {
+  const fail = (message: string): never => {
+    throw new Error(`Invalid scoring strategy result from "${strategyId}" for route "${route.id}": ${message}`)
+  }
+  if (!result || typeof result !== 'object' || Array.isArray(result)) fail('Expected a result object.')
+  if (result.score !== null && (!Number.isFinite(result.score) || result.score < 0 || result.score > 100)) {
+    fail('score must be null or a finite number between 0 and 100.')
+  }
+  if (!Array.isArray(result.observedFactors)) fail('observedFactors must be an array.')
+  if (!Array.isArray(result.missingFactors)) fail('missingFactors must be an array.')
+
+  const registeredIds = new Set(factors.map((factor) => factor.id))
+  const observedIds = new Set<string>()
+  for (const factor of result.observedFactors) {
+    if (!factor || typeof factor !== 'object' || Array.isArray(factor)) fail('Each observed factor must be an object.')
+    const { factorId, label, value, normalizedValue, weight, contribution } = factor
+    if (typeof factorId !== 'string' || !registeredIds.has(factorId)) fail(`Unknown observed factor ID: ${factorId}.`)
+    if (observedIds.has(factorId)) fail(`Duplicate observed factor ID: ${factorId}.`)
+    observedIds.add(factorId)
+    if (typeof label !== 'string') fail(`label for factor "${factorId}" must be a string.`)
+    if (!Number.isFinite(value) || value !== context.factors[factorId]) {
+      fail(`value for factor "${factorId}" must match a known context observation.`)
+    }
+    if (!Number.isFinite(normalizedValue) || normalizedValue < 0 || normalizedValue > 1) {
+      fail(`normalizedValue for factor "${factorId}" must be a finite number between 0 and 1.`)
+    }
+    if (!Number.isFinite(weight) || weight < 0) fail(`weight for factor "${factorId}" must be finite and non-negative.`)
+    if (!Number.isFinite(contribution)) fail(`contribution for factor "${factorId}" must be finite.`)
+  }
+
+  const missingIds = new Set<string>()
+  for (const factorId of result.missingFactors) {
+    if (typeof factorId !== 'string' || !registeredIds.has(factorId)) fail(`Unknown missing factor ID: ${factorId}.`)
+    if (missingIds.has(factorId)) fail(`Duplicate missing factor ID: ${factorId}.`)
+    if (observedIds.has(factorId)) fail(`Factor "${factorId}" cannot be both observed and missing.`)
+    missingIds.add(factorId)
+  }
 }
 
 export function evaluateRoutes(
@@ -200,25 +247,32 @@ export function evaluateRoutes(
     }
 
     const context = contextById.get(route.id) ?? { routeId: route.id, factors: {} }
-    const result = strategy.score({ route, context, factors, preset })
+    // With no active environmental factors, only duration is evaluated.
+    const activeStrategy = totalWeight === 0 ? weightedNormalizedScoring : strategy
+    const result = activeStrategy.score({ route, context, factors, preset })
+    validateStrategyResult(result, activeStrategy.id, route, context, factors)
     const observedById = new Map(result.observedFactors.map((factor) => [factor.factorId, factor]))
     const factorResults = factors.map((factor): FactorResult => {
       const value = context.factors[factor.id]
       const observed = observedById.get(factor.id)
-      const effectiveWeight = (preset.weightOverrides?.[factor.id] ?? factor.weight) / totalWeight
+      const effectiveWeight = totalWeight === 0 ? 0 : (preset.weightOverrides?.[factor.id] ?? factor.weight) / totalWeight
       if (value === null || value === undefined || !observed) {
         return { factorId: factor.id, label: factor.label, value: null, normalizedValue: null, effectiveWeight, contribution: null, status: 'unknown' }
       }
       return { factorId: factor.id, label: factor.label, value, normalizedValue: observed.normalizedValue, effectiveWeight, contribution: observed.normalizedValue * effectiveWeight, status: 'observed' }
     })
-    const missingFactors = factorResults.filter((factor) => factor.status === 'unknown').map((factor) => factor.factorId)
-    const hasMissingWeightedFactor = factorResults.some((factor) => factor.status === 'unknown' && factor.effectiveWeight > 0)
+    const unknownWeightedFactors = factorResults.filter((factor) => factor.status === 'unknown' && factor.effectiveWeight > 0)
+    const missingFactors = unknownWeightedFactors.map((factor) => factor.factorId)
+    const hasMissingWeightedFactor = missingFactors.length > 0
     const score = hasMissingWeightedFactor ? null : result.score
-    const dataCoverage = factorResults.reduce((sum, factor) => sum + (factor.status === 'observed' ? factor.effectiveWeight : 0), 0)
-    const unknownLabels = factorResults.filter((factor) => factor.status === 'unknown').map((factor) => factor.label)
-    const explanation = unknownLabels.length
-      ? `${route.name} has unknown ${unknownLabels.join(', ').toLowerCase()} data${hasMissingWeightedFactor ? '; its weighted score is unavailable' : ''}.`
-      : `${route.name} has observations for all positively weighted factors.`
+    const dataCoverage = Math.min(1, factorResults.reduce((sum, factor) => sum + (factor.status === 'observed' ? factor.effectiveWeight : 0), 0))
+    const explanation = totalWeight === 0
+      ? `${route.name} has no positively weighted factors; no environmental score was computed.`
+      : hasMissingWeightedFactor
+        ? `${route.name} has unknown ${unknownWeightedFactors.map((factor) => factor.label.toLowerCase()).join(', ')} data; its weighted score is unavailable.`
+        : score === null
+          ? `${route.name} has observations for all positively weighted factors, but the scoring strategy did not return a score.`
+          : `${route.name} has observations for all positively weighted factors.`
     return { routeId: route.id, durationMinutes: route.durationMinutes, extraMinutes, eligible, exclusionReasons: [], score, dataCoverage, factorResults, missingFactors, explanation }
   })
 
@@ -236,32 +290,39 @@ export function evaluateRoutes(
   let recommendedRouteId: string | null = null
   let basis: RecommendationBasis | null = null
   let status: EvaluationStatus
-  if (complete.length) {
-    recommendedRouteId = complete[0].routeId
-    basis = shortestOnly ? 'shortest_duration' : 'preference_score'
-    status = incomplete.length ? 'provisional' : 'recommended'
-  } else if (shortestOnly) {
+  if (shortestOnly) {
+    // Every eligible route is tied for the fastest duration. Scores are informational only.
     eligible.sort((a, b) => a.routeId < b.routeId ? -1 : a.routeId > b.routeId ? 1 : 0)
-    recommendedRouteId = eligible[0]?.routeId ?? null
-    basis = recommendedRouteId ? 'shortest_duration' : null
-    status = recommendedRouteId ? 'provisional' : 'insufficient_data'
+    recommendedRouteId = eligible[0].routeId
+    basis = 'shortest_duration'
+    status = 'recommended'
+  } else if (complete.length) {
+    recommendedRouteId = complete[0].routeId
+    basis = 'preference_score'
+    status = incomplete.length ? 'provisional' : 'recommended'
   } else {
     status = 'insufficient_data'
   }
 
   const warnings: string[] = []
-  if (incomplete.length) warnings.push('One or more eligible routes are missing positively weighted observations; the comparison is provisional.')
-  if (!complete.length && shortestOnly && recommendedRouteId) warnings.push('No eligible route has complete environmental observations; the shortest route was selected by duration, then route ID.')
-  if (!complete.length && !shortestOnly) warnings.push('No eligible route has complete observations for all positively weighted factors.')
+  if (totalWeight > 0 && incomplete.length) {
+    if (eligible.some((route) => route.missingFactors.length)) warnings.push(shortestOnly
+      ? 'Some eligible routes have missing positively weighted observations; this does not change the duration-only selection.'
+      : 'One or more eligible routes are missing positively weighted observations; the preference comparison is incomplete.')
+    if (eligible.some((route) => route.score === null && !route.missingFactors.length)) warnings.push(shortestOnly
+      ? 'The scoring strategy returned no score for an eligible route; duration-only selection is unaffected.'
+      : 'The scoring strategy returned no score for one or more eligible routes.')
+  }
+  if (!complete.length && !shortestOnly) warnings.push('No eligible route has a complete preference score.')
   if (routeResults.some((route) => !route.eligible)) warnings.push('Routes outside the maximum detour were excluded before scoring.')
 
   const winner = recommendedRouteId ? routeResults.find((route) => route.routeId === recommendedRouteId)! : null
   const winnerRoute = recommendedRouteId ? routeById.get(recommendedRouteId)! : null
   const explanation = winner && winnerRoute
     ? shortestOnly
-      ? `${winnerRoute.name} was selected ${eligible.length === 1 ? 'as the only route within the zero-minute limit' : winner.score === null ? 'by route ID because complete environmental scores were unavailable' : 'by preference score among routes tied for shortest duration'}. No environmental superiority is implied.`
-      : `${winnerRoute.name} had the highest preference score among eligible routes and adds ${winner.extraMinutes} minutes over the fastest route.${status === 'provisional' ? ' This comparison is provisional because an eligible alternative has missing weighted observations.' : ''}`
-    : 'No eligible route has complete observations for all positively weighted factors.'
+      ? `${winnerRoute.name} was selected ${eligible.length === 1 ? 'as the only route within the zero-minute limit' : 'by route ID among routes tied for shortest duration'}. No environmental superiority is implied.`
+      : `${winnerRoute.name} had the highest preference score among eligible routes and adds ${winner.extraMinutes} minutes over the fastest route.${status === 'provisional' ? ' This comparison is provisional because an eligible alternative has no complete preference score.' : ''}`
+    : 'No eligible route has a complete preference score.'
 
   return { presetId: preset.id, status, recommendedRouteId, basis, routes: routeResults, explanation, warnings }
 }

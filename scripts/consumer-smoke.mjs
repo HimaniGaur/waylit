@@ -33,6 +33,7 @@ try {
 
   const fixtureDirectory = join(root, 'tests', 'consumer')
   await cp(join(fixtureDirectory, 'consumer.ts'), join(consumerDirectory, 'consumer.ts'))
+  await cp(join(root, 'examples', 'provider-integration', 'index.ts'), join(consumerDirectory, 'provider-integration.ts'))
   await writeFile(join(consumerDirectory, 'tsconfig.json'), JSON.stringify({
     compilerOptions: {
       target: 'ES2022',
@@ -43,12 +44,17 @@ try {
       rootDir: '.',
       outDir: 'compiled',
     },
-    include: ['consumer.ts'],
+    include: ['consumer.ts', 'provider-integration.ts'],
   }, null, 2))
 
   const tsc = join(root, 'node_modules', '.bin', 'tsc')
   execFileSync(tsc, ['--project', join(consumerDirectory, 'tsconfig.json')], { cwd: consumerDirectory, stdio: 'inherit' })
   const runtimeOutput = execFileSync(process.execPath, [join(consumerDirectory, 'compiled', 'consumer.js')], {
+    cwd: consumerDirectory,
+    encoding: 'utf8',
+  })
+
+  const integrationOutput = execFileSync(process.execPath, [join(consumerDirectory, 'compiled', 'provider-integration.js')], {
     cwd: consumerDirectory,
     encoding: 'utf8',
   })
@@ -59,6 +65,7 @@ try {
   assert.equal(Object.hasOwn(packageJson, 'dependencies'), false)
   console.log(`Consumer import, TypeScript check, runtime recommendation, and package contents passed (${packedFiles.size} files).`)
   process.stdout.write(runtimeOutput)
+  process.stdout.write(integrationOutput)
 } finally {
   await rm(temporaryDirectory, { recursive: true, force: true })
 }

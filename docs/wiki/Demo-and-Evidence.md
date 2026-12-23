@@ -14,5 +14,5 @@ Local `.evidence` packs are ignored and are not included in the repository or th
 
 ## Scope of verification
 
-The documented runs check the browser demo against synthetic fixtures. They do not verify live map integrations, live environmental feeds, production hosting, mobile behavior, customer adoption, or safety outcomes.
+The historical Kane runs check the browser demo against synthetic fixtures. The release checklist also contains a separate optional browser smoke test for desktop and mobile-sized viewports. Neither test verifies live map integrations, live environmental feeds, production hosting, native mobile behavior, customer adoption, or safety outcomes. See [release checklist](https://github.com/HimaniGaur/waylit/blob/main/docs/RELEASE_CHECKLIST.md).
 
